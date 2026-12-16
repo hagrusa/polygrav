@@ -2,7 +2,10 @@ import numpy as np
 import os
 import ctypes
 
-libpolygrav = ctypes.CDLL(os.path.join(os.path.dirname(os.path.realpath(__file__)),'libpolygrav.so'))
+# the compiled library: beside this file, or wherever $POLYGRAV_LIB points (e.g. a build kept
+# outside the repo)
+_LIB = os.environ.get('POLYGRAV_LIB') or os.path.join(os.path.dirname(os.path.realpath(__file__)),'libpolygrav.so')
+libpolygrav = ctypes.CDLL(_LIB)
 
 # Define function argument and return types
 libpolygrav.polyGrav.restype = None
@@ -233,190 +236,41 @@ def get_faces_on_edge(faces, edges):
     faces_on_edge = np.sort(np.column_stack([owner[first], owner[first+1]]), axis=1)
     return faces_on_edge
 
+def _principal_rotation(inertia):
+    #eigenvectors of the inertia tensor, smallest moment first (columns)
+    eigVal, eigVec = np.linalg.eig(inertia)
+    order = np.argsort(eigVal)
+    return eigVec[:,order]
+
 def recenter_shape(verts,faces, align_principal_axes=True):
     #oftentimes .obj files are provided in a non-principal axis aligned and centered format
     #this may not be what we want for dynamics simulations
     #but use this function at your own risk!
-
-
-    rho = 1 #doesn't actually matter, density can be any constant
-    P = np.zeros((3,3))
-    for j in range(0,3):
-        for k in range(0,3):
-            V = 0.0
-            R = np.zeros(3)
-            for i in range(0,len(faces[:,0])):
-                D = verts[faces[i,0]]
-                E = verts[faces[i,1]]
-                F = verts[faces[i,2]]
-
-                G = E-D
-                H = F-D
-                N = np.cross(G,H)
-                dV = np.abs(np.dot(D/3.0,N/2.0))
-
-                dR = (D+E+F)/4.0
-                V += dV
-                R += dV*dR
-
-                P[j,k] += (rho*dV/20.) * (2.*D[j]*D[k] + 2.*E[j]*E[k] + 2.*F[j]*F[k] 
-                                         + D[j]*E[k] + D[k]*E[j] 
-                                         + D[j]*F[k] + D[k]*F[j]
-                                         + E[j]*F[k] + E[k]*F[j])
-    R = R/V
-    # print('com offset:', R)
+    #(verts is shifted in place to the centre of mass, as before)
+    V, R, I = mass_properties(verts, faces)
     verts -= R #center on center of mass
-
     if align_principal_axes:
-        M = rho*V
-        X, Y, Z = R
-        #make inertia tensor:
-        Ixx = np.sum(np.diag(P)) - P[0,0]
-        Iyy = np.sum(np.diag(P)) - P[1,1]
-        Izz = np.sum(np.diag(P)) - P[2,2]
-        Ixy = -P[0,1]
-        Ixz = -P[0,2]
-        Iyz = -P[1,2]
-
-        I = np.array([[Ixx, Ixy, Ixz],
-                      [Ixy, Iyy, Iyz],
-                      [Ixz, Iyz, Izz]])
-
-        I -= M*np.array([[Y**2+Z**2, -X*Y, -X*Z],
-                         [-X*Y, X**2+Z**2, -Y*Z],\
-                         [-X*Z, -Y*Z, X**2+Y**2]])
-
-        #rotate verts to principal axis alignment
-        eigVal, eigVec = np.linalg.eig(I)
-        order = np.argsort(eigVal)
-        eigVal = eigVal[order]
-        eigVec = eigVec[:,order]
-        verts = np.dot(verts, eigVec)
+        verts = np.dot(verts, _principal_rotation(I)) #rotate verts to principal axis alignment
     return verts
 
 def recenter_shape_porter(verts,faces, vertex_normals, align_principal_axes=True):
     #oftentimes .obj files are provided in a non-principal axis aligned and centered format
     #this may not be what we want for dynamics simulations
     #but use this function at your own risk!
-
-
-    rho = 1 #doesn't actually matter, density can be any constant
-    P = np.zeros((3,3))
-    for j in range(0,3):
-        for k in range(0,3):
-            V = 0.0
-            R = np.zeros(3)
-            for i in range(0,len(faces[:,0])):
-                D = verts[faces[i,0]]
-                E = verts[faces[i,1]]
-                F = verts[faces[i,2]]
-
-                G = E-D
-                H = F-D
-                N = np.cross(G,H)
-                dV = np.abs(np.dot(D/3.0,N/2.0))
-
-                dR = (D+E+F)/4.0
-                V += dV
-                R += dV*dR
-
-                P[j,k] += (rho*dV/20.) * (2.*D[j]*D[k] + 2.*E[j]*E[k] + 2.*F[j]*F[k] 
-                                         + D[j]*E[k] + D[k]*E[j] 
-                                         + D[j]*F[k] + D[k]*F[j]
-                                         + E[j]*F[k] + E[k]*F[j])
-    R = R/V
-    # print('com offset:', R)
+    V, R, I = mass_properties(verts, faces)
     verts -= R #center on center of mass
-
     if align_principal_axes:
-        M = rho*V
-        X, Y, Z = R
-        #make inertia tensor:
-        Ixx = np.sum(np.diag(P)) - P[0,0]
-        Iyy = np.sum(np.diag(P)) - P[1,1]
-        Izz = np.sum(np.diag(P)) - P[2,2]
-        Ixy = -P[0,1]
-        Ixz = -P[0,2]
-        Iyz = -P[1,2]
-
-        I = np.array([[Ixx, Ixy, Ixz],
-                      [Ixy, Iyy, Iyz],
-                      [Ixz, Iyz, Izz]])
-
-        I -= M*np.array([[Y**2+Z**2, -X*Y, -X*Z],
-                         [-X*Y, X**2+Z**2, -Y*Z],\
-                         [-X*Z, -Y*Z, X**2+Y**2]])
-
-        #rotate verts to principal axis alignment
-        eigVal, eigVec = np.linalg.eig(I)
-        order = np.argsort(eigVal)
-        eigVal = eigVal[order]
-        eigVec = eigVec[:,order]
+        eigVec = _principal_rotation(I)
         verts = np.dot(verts, eigVec)
-
         vertex_normals = np.dot(vertex_normals, eigVec)
-
     return verts, vertex_normals
 
 
 def compute_principal_axes(verts, faces):
     #compute the offset and rotation matrix that would rotate a shape model to principal axis alignment
+    V, offset, I = mass_properties(verts, faces)
+    return offset, _principal_rotation(I)
 
-    rho = 1 #doesn't actually matter, density can be any constant
-    P = np.zeros((3,3))
-    for j in range(0,3):
-        for k in range(0,3):
-            V = 0.0
-            R = np.zeros(3)
-            for i in range(0,len(faces[:,0])):
-                D = verts[faces[i,0]]
-                E = verts[faces[i,1]]
-                F = verts[faces[i,2]]
-
-                G = E-D
-                H = F-D
-                N = np.cross(G,H)
-                dV = np.abs(np.dot(D/3.0,N/2.0))
-
-                dR = (D+E+F)/4.0
-                V += dV
-                R += dV*dR
-
-                P[j,k] += (rho*dV/20.) * (2.*D[j]*D[k] + 2.*E[j]*E[k] + 2.*F[j]*F[k] 
-                                         + D[j]*E[k] + D[k]*E[j] 
-                                         + D[j]*F[k] + D[k]*F[j]
-                                         + E[j]*F[k] + E[k]*F[j])
-    R = R/V
-
-
-    offset = R #want to return this
-
-
-    M = rho*V
-    X, Y, Z = R
-    #make inertia tensor:
-    Ixx = np.sum(np.diag(P)) - P[0,0]
-    Iyy = np.sum(np.diag(P)) - P[1,1]
-    Izz = np.sum(np.diag(P)) - P[2,2]
-    Ixy = -P[0,1]
-    Ixz = -P[0,2]
-    Iyz = -P[1,2]
-
-    I = np.array([[Ixx, Ixy, Ixz],
-                  [Ixy, Iyy, Iyz],
-                  [Ixz, Iyz, Izz]])
-
-    I -= M*np.array([[Y**2+Z**2, -X*Y, -X*Z],
-                     [-X*Y, X**2+Z**2, -Y*Z],\
-                     [-X*Z, -Y*Z, X**2+Y**2]])
-
-    #rotate verts to principal axis alignment
-    eigVal, eigVec = np.linalg.eig(I)
-    order = np.argsort(eigVal)
-    eigVal = eigVal[order]
-    eigVec = eigVec[:,order]
-    # verts = np.dot(verts, eigVec)
-    return offset, eigVec
 
 
 
@@ -554,3 +408,136 @@ def polygrav_slow(r_field, sigma, verts, faces, edges, faces_on_edge, G=6.67430e
     return dU, U
 
 
+
+# ---------------------------------------------------------------------------------------------
+# Mesh tools and surface fields, vectorised (fast for meshes of millions of facets)
+# ---------------------------------------------------------------------------------------------
+
+def read_obj(obj_file):
+    #fast reader for large .obj files: vertices (nv,3) float64 and faces (nf,3) int32, 0-based.
+    #reads only 'v x y z' and 'f a b c' lines ('f a/t/n ...' also works)
+    vlines, flines = [], []
+    with open(obj_file, 'rb') as fh:
+        for line in fh:
+            if line.startswith(b'v '):
+                vlines.append(line[2:])
+            elif line.startswith(b'f '):
+                flines.append(line[2:])
+    verts = np.array(b' '.join(vlines).split(), dtype=np.float64).reshape(-1, 3)
+    tokens = b' '.join(flines).split()
+    if tokens and b'/' in tokens[0]:
+        tokens = [t.split(b'/')[0] for t in tokens]
+    faces = (np.array(tokens, dtype=np.int64).reshape(-1, 3) - 1).astype(np.int32)
+    return verts, faces
+
+def face_normals_and_areas(verts, faces):
+    #unit normals from the vertex order (outward when faces are counter-clockwise seen from
+    #outside, which check_mesh tests) and areas. Unlike get_face_normals, this does not look at
+    #the direction from the origin, so it is right for concave shapes
+    a, b, c = (verts[faces[:,k]] for k in range(3))
+    n = np.cross(b - a, c - a)
+    norm = np.linalg.norm(n, axis=1)
+    return n / norm[:,np.newaxis], 0.5 * norm
+
+def check_mesh(verts, faces):
+    #is the mesh closed (every edge on exactly two faces), consistently ordered (every edge run
+    #once in each direction) and outward-facing (positive volume)? Returns a dict
+    faces = np.asarray(faces)
+    half = np.vstack([faces[:,0:2], faces[:,1:], faces[:,[2,0]]]).astype(np.int64)
+    nv = int(half.max()) + 1
+    code = np.sort(half, axis=1)
+    code = code[:,0]*nv + code[:,1]
+    _, counts = np.unique(code, return_counts=True)
+    directed = half[:,0]*nv + half[:,1]
+    consistent = (len(np.unique(directed)) == len(directed)
+                  and bool(np.all(np.isin(half[:,1]*nv + half[:,0], directed))))
+    volume = mass_properties(verts, faces)[0]
+    return {'n_vertices': len(verts), 'n_faces': len(faces), 'n_edges': len(counts),
+            'euler': len(verts) - len(counts) + len(faces),
+            'closed': bool(np.all(counts == 2)), 'consistent': bool(consistent),
+            'outward': bool(volume > 0), 'volume': float(volume)}
+
+def mass_properties(verts, faces):
+    #volume, centre of mass and inertia tensor about the centre of mass, for unit density.
+    #Sums signed tetrahedra (origin, a, b, c), so it is right for concave shapes too
+    #(Tonon 2004). Multiply the inertia tensor by the density for physical units
+    a, b, c = (verts[faces[:,k]] for k in range(3))
+    A = np.stack([a, b, c], axis=2) #columns a, b, c
+    det = np.linalg.det(A) #6 x signed tetrahedron volume
+    volume = det.sum() / 6.0
+    com = (det[:,np.newaxis] * (a + b + c)).sum(axis=0) / (4.0 * det.sum())
+    canon = (np.ones((3,3)) + np.eye(3)) / 120.0
+    C = np.einsum('n,nij,jk,nlk->il', det, A, canon, A) #second moments about the origin
+    C -= volume * np.outer(com, com) #... about the centre of mass
+    inertia = np.trace(C) * np.eye(3) - C
+    return float(volume), com, inertia
+
+def j2_coefficient(verts, faces, r_ref):
+    #unnormalised J2 of the uniform-density shape about its centre of mass, along the mesh's
+    #own z axis: (I_zz - (I_xx + I_yy)/2) / (M r_ref^2). r_ref in the units of verts
+    volume, com, I = mass_properties(verts, faces)
+    return float((I[2,2] - 0.5*(I[0,0] + I[1,1])) / (volume * r_ref**2))
+
+_POOL = {}
+
+def _pool_init(verts, faces, edges, faces_on_edge):
+    _POOL.update(verts=verts, faces=faces, edges=edges, faces_on_edge=faces_on_edge)
+
+def _pool_chunk(points):
+    return calc_polygrav_many(points, _POOL['verts'], _POOL['faces'], _POOL['edges'], _POOL['faces_on_edge'])
+
+def calc_polygrav_many(points, verts, faces, edges=None, faces_on_edge=None, nproc=1, chunk=256):
+    #calc_polygrav at many points (n,3): returns acceleration (n,3) and potential (n,), with
+    #G = density = 1 as calc_polygrav. nproc > 1 spreads the points over processes (fork).
+    #For meshes over ~350k faces, older builds of libpolygrav need a larger stack (ulimit -s)
+    if edges is None or faces_on_edge is None:
+        edges = get_edges(faces)
+        faces_on_edge = get_faces_on_edge(faces, edges)
+    verts = np.ascontiguousarray(verts, dtype=np.float64)
+    faces = np.ascontiguousarray(faces, dtype=np.int32)
+    edges = np.ascontiguousarray(edges, dtype=np.int32)
+    faces_on_edge = np.ascontiguousarray(faces_on_edge, dtype=np.int32)
+    points = np.atleast_2d(np.asarray(points, dtype=np.float64))
+    if nproc > 1 and len(points) > chunk:
+        import multiprocessing as mp
+        parts = [points[i:i+chunk] for i in range(0, len(points), chunk)]
+        with mp.get_context('fork').Pool(nproc, _pool_init, (verts, faces, edges, faces_on_edge)) as pool:
+            out = pool.map(_pool_chunk, parts)
+        return np.concatenate([o[0] for o in out]), np.concatenate([o[1] for o in out])
+    accel = np.empty((len(points), 3))
+    potential = np.empty(len(points))
+    for i, r in enumerate(points):
+        accel[i], potential[i] = calc_polygrav(np.ascontiguousarray(r), verts, faces, edges, faces_on_edge)
+    return accel, potential
+
+def surface_field(verts, faces, G_rho, omega, spin_axis=(0.0, 0.0, 1.0), nproc=1, gravity=None):
+    #gravity and spin at the centre of every face, for a uniform-density body spinning at a
+    #constant rate omega [rad/s] about spin_axis (through the origin of verts). As
+    #example/surface_slopes.py, extended. G_rho = G * density in units matching verts
+    #(e.g. GM / volume). gravity = (accel (nf,3), potential (nf,)) per unit G_rho, if already
+    #computed. Returns a dict of per-face arrays:
+    #  midpoints, normals, areas
+    #  a_grav, U_grav      gravitational acceleration and potential (positive, GM/r far away)
+    #  a_net               a_grav plus the centrifugal acceleration
+    #  phi                 effective potential -U_grav - |omega x r|^2 / 2 (lower = downhill)
+    #  slope_deg           angle between a_net and the inward normal
+    #  a_normal            a_net . outward normal: < 0 holds material down, > 0 lofts it
+    #  height              (phi - <phi>) / <|a_net|>, area-weighted means: geopotential height
+    midpoints = get_face_midpoints(verts, faces)
+    normals, areas = face_normals_and_areas(verts, faces)
+    if gravity is None:
+        gravity = calc_polygrav_many(midpoints, verts, faces, nproc=nproc)
+    a_grav = gravity[0] * G_rho
+    U_grav = gravity[1] * G_rho
+    w = omega * np.asarray(spin_axis, dtype=np.float64) / np.linalg.norm(spin_axis)
+    w_x_r = np.cross(w, midpoints)
+    a_net = a_grav - np.cross(w, w_x_r)
+    phi = -U_grav - 0.5 * np.sum(w_x_r**2, axis=1)
+    g = np.linalg.norm(a_net, axis=1)
+    cos_slope = np.clip(np.sum(-normals * a_net, axis=1) / g, -1.0, 1.0)
+    weights = areas / areas.sum()
+    return {'midpoints': midpoints, 'normals': normals, 'areas': areas,
+            'a_grav': a_grav, 'U_grav': U_grav, 'a_net': a_net, 'phi': phi,
+            'slope_deg': np.degrees(np.arccos(cos_slope)),
+            'a_normal': np.sum(a_net * normals, axis=1),
+            'height': (phi - np.sum(weights * phi)) / np.sum(weights * g)}
