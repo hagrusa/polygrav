@@ -541,3 +541,254 @@ def surface_field(verts, faces, G_rho, omega, spin_axis=(0.0, 0.0, 1.0), nproc=1
             'slope_deg': np.degrees(np.arccos(cos_slope)),
             'a_normal': np.sum(a_net * normals, axis=1),
             'height': (phi - np.sum(weights * phi)) / np.sum(weights * g)}
+
+
+# ---------------------------------------------------------------------------------------------
+# Regions on a surface mesh, and equilibrium points of a uniformly rotating polyhedron.
+# (scipy is imported inside the functions that need it: sparse graphs, kd-trees)
+# ---------------------------------------------------------------------------------------------
+
+def face_adjacency(faces):
+    #pairs (m,2) of faces that share an edge, ascending in both columns (m = 3 nf / 2 for a closed mesh)
+    return get_faces_on_edge(faces, get_edges(faces))
+
+def face_components(adjacency, n_faces, mask=None):
+    #connected components, through shared edges, of the faces where mask is True (default: all).
+    #Returns labels (n_faces,) int: -1 outside the mask, else 0, 1, ... with 0 the component of
+    #most faces. adjacency from face_adjacency
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+    adjacency = np.asarray(adjacency)
+    mask = np.ones(n_faces, dtype=bool) if mask is None else np.asarray(mask, dtype=bool)
+    keep = mask[adjacency[:,0]] & mask[adjacency[:,1]]
+    a, b = adjacency[keep,0], adjacency[keep,1]
+    graph = coo_matrix((np.ones(len(a), dtype=np.int8), (a, b)), shape=(n_faces, n_faces))
+    _, raw = connected_components(graph, directed=False)
+    labels = np.full(n_faces, -1, dtype=np.int64)
+    if mask.any():
+        ids, inverse, counts = np.unique(raw[mask], return_inverse=True, return_counts=True)
+        rank = np.empty(len(ids), dtype=np.int64)
+        rank[np.argsort(-counts, kind='stable')] = np.arange(len(ids))
+        labels[mask] = rank[inverse]
+    return labels
+
+def local_minima(values, points, radius, adjacency, mask=None, candidates=None):
+    #faces whose value is the lowest among all faces whose centre (points, (n,3)) lies within the
+    #straight-line distance radius of theirs (ties: the lowest index wins). Faces outside mask
+    #(default: none) are neither minima nor compared. Returns face indices, lowest value first.
+    #A larger radius keeps only the broader minima. adjacency from face_adjacency. candidates: only
+    #test these faces (e.g. the minima found at a smaller radius), still comparing against all
+    from scipy.spatial import cKDTree
+    values = np.asarray(values, dtype=np.float64)
+    n = len(values)
+    mask = np.ones(n, dtype=bool) if mask is None else np.asarray(mask, dtype=bool)
+    v = np.where(mask, values, np.inf)
+    #cheap first pass: no lower edge-neighbour
+    low = v.copy()
+    a, b = adjacency[:,0], adjacency[:,1]
+    np.minimum.at(low, a, v[b])
+    np.minimum.at(low, b, v[a])
+    cand = np.where(mask & (v <= low))[0]
+    if candidates is not None:
+        cand = np.intersect1d(cand, np.asarray(candidates))
+    tree = cKDTree(points)
+    keep = []
+    for i in cand:
+        ball = np.sort(np.array(tree.query_ball_point(points[i], radius), dtype=np.int64))
+        ball = ball[mask[ball]]
+        if ball[np.argmin(values[ball])] == i:
+            keep.append(i)
+    keep = np.array(keep, dtype=np.int64)
+    return keep[np.argsort(values[keep], kind='stable')]
+
+def grow_basins(values, adjacency, seeds, delta):
+    #for each seed face, the faces connected to it (through shared edges) whose value is within
+    #delta above the seed's. Returns a list of index arrays, one per seed. Basins of nearby seeds
+    #may overlap
+    values = np.asarray(values, dtype=np.float64)
+    adjacency = np.asarray(adjacency)
+    out = []
+    for s in np.atleast_1d(seeds):
+        labels = face_components(adjacency, len(values), values <= values[s] + delta)
+        out.append(np.where(labels == labels[s])[0])
+    return out
+
+def watershed_basins(values, adjacency, seeds, delta):
+    #like grow_basins, but the basins are disjoint. A priority flood (lowest value first) from all
+    #seeds at once assigns every face to the seed whose flood reaches it first (its catchment; the
+    #watershed lines run along the ridges between seeds). Each basin is then the part of its
+    #catchment with value <= the seed's value + delta that is connected to the seed.
+    #Returns a list of index arrays, one per seed (a seed always belongs to its own basin)
+    import heapq
+    values = np.asarray(values, dtype=np.float64)
+    adjacency = np.asarray(adjacency)
+    seeds = np.atleast_1d(seeds)
+    n = len(values)
+    src = np.concatenate([adjacency[:,0], adjacency[:,1]])
+    dst = np.concatenate([adjacency[:,1], adjacency[:,0]])
+    order = np.argsort(src, kind='stable')
+    dst = dst[order].tolist()
+    ptr = np.concatenate([[0], np.cumsum(np.bincount(src, minlength=n))]).tolist()
+    label = np.full(n, -1, dtype=np.int64)
+    heap = []
+    for k, s in enumerate(seeds):
+        label[s] = k
+    for k, s in enumerate(seeds):
+        for j in dst[ptr[s]:ptr[s+1]]:
+            if label[j] < 0:
+                heapq.heappush(heap, (values[j], j, k))
+    while heap:
+        v, i, k = heapq.heappop(heap)
+        if label[i] >= 0:
+            continue
+        label[i] = k
+        for j in dst[ptr[i]:ptr[i+1]]:
+            if label[j] < 0:
+                heapq.heappush(heap, (values[j], j, k))
+    limit = values[seeds] + delta
+    ok = (label >= 0) & (values <= limit[np.maximum(label, 0)])
+    same = adjacency[label[adjacency[:,0]] == label[adjacency[:,1]]]
+    comp = face_components(same, n, ok)
+    return [np.where((comp == comp[s]) & ok)[0] for s in seeds]
+
+def points_inside(verts, faces, points, chunk=200):
+    #True where a point lies inside the closed, outward-oriented mesh: the winding number
+    #(sum of the signed solid angles of the faces, / 4 pi) exceeds 1/2
+    verts = np.asarray(verts, dtype=np.float64)
+    a, b, c = (verts[faces[:,k]] for k in range(3))
+    points = np.atleast_2d(np.asarray(points, dtype=np.float64))
+    out = np.zeros(len(points), dtype=bool)
+    box = np.all((points >= verts.min(axis=0)) & (points <= verts.max(axis=0)), axis=1)   #outside the box: outside
+    todo = np.where(box)[0]
+    for s in range(0, len(todo), chunk):
+        sel = todo[s:s+chunk]
+        p = points[sel,np.newaxis,:]
+        ra, rb, rc = a - p, b - p, c - p
+        la, lb, lc = (np.linalg.norm(r, axis=2) for r in (ra, rb, rc))
+        num = np.einsum('ijk,ijk->ij', ra, np.cross(rb, rc))
+        den = (la*lb*lc + la*np.einsum('ijk,ijk->ij', rb, rc) + lb*np.einsum('ijk,ijk->ij', rc, ra)
+               + lc*np.einsum('ijk,ijk->ij', ra, rb))
+        out[sel] = 2.0 * np.arctan2(num, den).sum(axis=1) / (4.0*np.pi) > 0.5
+    return out
+
+def _eq_force(points, G_rho, omega, axis, field):
+    acc, pot = field(points)
+    perp = points - np.outer(points @ axis, axis)
+    return G_rho * acc + omega**2 * perp, perp, G_rho * pot
+
+def equilibrium_points(verts, faces, G_rho, omega, r_max, spacing, spin_axis=(0.0, 0.0, 1.0),
+                       z_levels=(0.0,), field=None, nproc=1, tol=1e-9, h=None, max_iter=40):
+    #equilibrium points of the rotating frame of a uniform-density polyhedron spinning at a constant
+    #rate omega [rad/s] about spin_axis through the origin of verts: the points outside the body
+    #where gravitational plus centrifugal acceleration vanish, a_grav + omega^2 r_perp = 0.
+    #Method: the force is evaluated on a grid of points (spacing apart, up to r_max from the axis,
+    #at heights z_levels along it), points inside the body are dropped, the local minima of the
+    #force magnitude on the grid are refined by damped Newton steps (central-difference Jacobian,
+    #least squares, so that degenerate rings do not break it), and the converged points that lie
+    #outside the body and within r_max (+ spacing) of the axis are kept, merged when closer than spacing/4. A smaller spacing and more
+    #z_levels find more points; points between grid nodes whose force never dips to a local
+    #minimum can be missed. G_rho as surface_field (G * density, in units matching verts).
+    #field(points) -> (accel, potential) per unit G_rho, if you have a faster one than
+    #calc_polygrav_many. h: finite-difference step (default spacing/100).
+    #Returns a dict of arrays, sorted by effective potential:
+    #  points (k,3), phi (k,) effective potential -U - omega^2 |r_perp|^2 / 2,
+    #  residual (k,) |a_grav + omega^2 r_perp|, hessian_eigenvalues (k,3) of phi (ascending),
+    #  index (k,) the number of negative ones (0 minimum, 1 saddle, 2, 3 maximum),
+    #  height (k,) distance above the nearest face along its normal (> 0 outside)
+    verts = np.asarray(verts, dtype=np.float64)
+    faces = np.asarray(faces)
+    if field is None:
+        edges = get_edges(faces)
+        foe = get_faces_on_edge(faces, edges)
+        field = lambda pts: calc_polygrav_many(pts, verts, faces, edges, foe, nproc=nproc)
+    axis = np.asarray(spin_axis, dtype=np.float64)
+    axis = axis / np.linalg.norm(axis)
+    e1 = np.cross(axis, [1.0, 0.0, 0.0] if abs(axis[0]) < 0.9 else [0.0, 1.0, 0.0])
+    e1 /= np.linalg.norm(e1)
+    e2 = np.cross(axis, e1)
+    h = spacing / 100.0 if h is None else h
+    n = int(np.ceil(r_max / spacing))
+    ax = np.arange(-n, n + 1) * spacing
+    zs = np.asarray(z_levels, dtype=np.float64)
+    X, Y, Z = np.meshgrid(ax, ax, zs, indexing='ij')
+    grid = X[...,None]*e1 + Y[...,None]*e2 + Z[...,None]*axis
+    flat = grid.reshape(-1, 3)
+    inside = points_inside(verts, faces, flat)
+    f = np.full(len(flat), np.inf)
+    ok = ~inside
+    if ok.any():
+        F, _, _ = _eq_force(flat[ok], G_rho, omega, axis, field)
+        f[ok] = np.linalg.norm(F, axis=1)
+    f = f.reshape(X.shape)
+    #grid local minima of |force| (over the 3x3x3 neighbourhood)
+    pad = np.pad(f, 1, constant_values=np.inf)
+    ismin = np.isfinite(f)
+    for dx in (-1, 0, 1):
+        for dy in (-1, 0, 1):
+            for dz in (-1, 0, 1):
+                if (dx, dy, dz) != (0, 0, 0):
+                    nb = pad[1+dx:1+dx+f.shape[0], 1+dy:1+dy+f.shape[1], 1+dz:1+dz+f.shape[2]]
+                    ismin &= f <= nb
+    p = grid[ismin]
+    empty = {'points': np.zeros((0, 3)), 'phi': np.zeros(0), 'residual': np.zeros(0),
+             'hessian_eigenvalues': np.zeros((0, 3)), 'index': np.zeros(0, dtype=int), 'height': np.zeros(0)}
+    if len(p) == 0:
+        return empty
+    eye = np.eye(3) * h
+    for _ in range(max_iter):
+        F0, perp, _ = _eq_force(p, G_rho, omega, axis, field)
+        scale = omega**2 * np.maximum(np.linalg.norm(perp, axis=1), spacing)
+        if np.all(np.linalg.norm(F0, axis=1) < tol * scale):
+            break
+        J = np.empty((len(p), 3, 3))
+        for k in range(3):
+            Fp = _eq_force(p + eye[k], G_rho, omega, axis, field)[0]
+            Fm = _eq_force(p - eye[k], G_rho, omega, axis, field)[0]
+            J[:,:,k] = (Fp - Fm) / (2*h)
+        step = np.empty_like(p)
+        for i in range(len(p)):
+            step[i] = -np.linalg.lstsq(J[i], F0[i], rcond=1e-6)[0]
+        big = np.linalg.norm(step, axis=1) > spacing
+        step[big] *= (spacing / np.linalg.norm(step[big], axis=1))[:,None]
+        p = p + step
+    F0, perp, U = _eq_force(p, G_rho, omega, axis, field)
+    res = np.linalg.norm(F0, axis=1)
+    scale = omega**2 * np.maximum(np.linalg.norm(perp, axis=1), spacing)
+    good = (res < 100 * tol * scale) & (np.linalg.norm(perp, axis=1) <= r_max + spacing) & ~points_inside(verts, faces, p)
+    p, res, U, perp = p[good], res[good], U[good], perp[good]
+    if len(p) == 0:
+        return empty
+    order = np.argsort(res)
+    kept = []
+    for i in order:
+        if all(np.linalg.norm(p[i] - p[j]) > spacing / 4 for j in kept):
+            kept.append(i)
+    p, res, U, perp = p[kept], res[kept], U[kept], perp[kept]
+    phi = -U - 0.5 * omega**2 * np.sum(perp**2, axis=1)
+    order = np.argsort(phi)
+    p, res, phi = p[order], res[order], phi[order]
+    hess = np.empty((len(p), 3))
+    for i in range(len(p)):
+        J = np.empty((3, 3))
+        for k in range(3):
+            Fp = _eq_force(p[i:i+1] + eye[k], G_rho, omega, axis, field)[0][0]
+            Fm = _eq_force(p[i:i+1] - eye[k], G_rho, omega, axis, field)[0][0]
+            J[:,k] = (Fp - Fm) / (2*h)
+        hess[i] = np.linalg.eigvalsh(-0.5 * (J + J.T))                #Hessian of phi = -d(force)/dr
+    from scipy.spatial import cKDTree
+    mid = get_face_midpoints(verts, faces)
+    nrm = face_normals_and_areas(verts, faces)[0]
+    _, near = cKDTree(mid).query(p)
+    height = np.sum((p - mid[near]) * nrm[near], axis=1)
+    return {'points': p, 'phi': phi, 'residual': res, 'hessian_eigenvalues': hess,
+            'index': np.sum(hess < 0, axis=1), 'height': height}
+
+def escape_margin(phi, phi_equilibria):
+    #energy margin per unit mass, lowest equilibrium potential minus the potential at each point:
+    #> 0 means a particle there needs that much energy [J/kg] to reach the lowest equilibrium
+    #point's level, < 0 means it is already above it
+    return np.min(phi_equilibria) - np.asarray(phi, dtype=np.float64)
+
+def min_launch_speed(phi, phi_equilibria):
+    #speed [m/s] in the rotating frame that supplies the escape_margin, sqrt(2 max(0, margin))
+    return np.sqrt(2.0 * np.maximum(0.0, escape_margin(phi, phi_equilibria)))
