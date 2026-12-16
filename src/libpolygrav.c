@@ -131,7 +131,13 @@ void polyGrav(double r_field[3], double verts[][3], int faces[][3], int edges[][
     double dU_edge[3] = {0.0, 0.0, 0.0};
     double U_edge = 0.0;
     Vector3D dU_toAdd;
-    Vector3D nhat_faces[num_faces]; // normal vector at each face
+    // normal vector at each face: on the heap, since a stack array overflows the default
+    // 8 MB stack for meshes of more than ~350k facets
+    Vector3D *nhat_faces = malloc((size_t)num_faces * sizeof(Vector3D));
+    if (nhat_faces == NULL) {
+        fprintf(stderr, "polyGrav: cannot allocate %d face normals\n", num_faces);
+        exit(EXIT_FAILURE);
+    }
     
     int i;
 
@@ -268,6 +274,7 @@ void polyGrav(double r_field[3], double verts[][3], int faces[][3], int edges[][
     dU[1] = -G * sigma * dU_edge[1] + G * sigma * dU_face[1];
     dU[2] = -G * sigma * dU_edge[2] + G * sigma * dU_face[2];
     U[0] = 0.5 * G * sigma * U_edge - 0.5 * G * sigma * U_face;
+    free(nhat_faces);
 }
 
 

@@ -200,28 +200,37 @@ def get_face_normals_porter(verts, faces, vertex_normals):
 
 def get_edges(faces):
     #get all the edges
-    edges_all = np.row_stack([faces[:,0:2], faces[:,1:], faces[:,[2,0]]])
+    edges_all = np.vstack([faces[:,0:2], faces[:,1:], faces[:,[2,0]]])
     edges_ordered =np.sort(edges_all, axis=1)
     edges = np.unique(edges_ordered, axis=0)
     return edges
 
 def get_faces_on_edge(faces, edges):
-     #get the two faces on each edge
-    faces_on_edge = np.empty(np.shape(edges), dtype=int)
+    #get the two faces on each edge (in ascending order), for edges as given by get_edges.
+    #sorts the faces' edges instead of searching every face for every edge, so it stays fast
+    #for meshes with millions of faces
+    faces = np.asarray(faces)
+    edges = np.asarray(edges)
+    n_faces = len(faces)
+    face_edges = np.sort(np.vstack([faces[:,0:2], faces[:,1:], faces[:,[2,0]]]), axis=1).astype(np.int64)
+    owner = np.tile(np.arange(n_faces), 3)
+    nv = int(max(face_edges.max(), edges.max())) + 1
+    code = face_edges[:,0]*nv + face_edges[:,1]
+    order = np.argsort(code, kind='stable')
+    code = code[order]
+    owner = owner[order]
 
-    for i, (v1_ind, v2_ind) in enumerate(edges):
-        # Find all faces that contain v1_ind or v2_ind
-        contains_v1 = np.any(faces == v1_ind, axis=1)
-        contains_v2 = np.any(faces == v2_ind, axis=1)
+    edge_code = np.sort(edges, axis=1).astype(np.int64)
+    edge_code = edge_code[:,0]*nv + edge_code[:,1]
+    first = np.searchsorted(code, edge_code, side='left')
+    last = np.searchsorted(code, edge_code, side='right')
+    n_on_edge = last - first
+    if np.any(n_on_edge != 2):
+        #every edge of a closed polyhedron belongs to exactly two faces
+        raise ValueError("%d edges do not belong to exactly two faces: is the mesh closed?"
+                         % np.sum(n_on_edge != 2))
 
-        # Find faces that contain both v1_ind and v2_ind
-        common_faces = np.where(contains_v1 & contains_v2)[0]
-
-        # Ensure there are exactly two common faces
-        assert(len(common_faces==2))
-
-        faces_on_edge[i] = common_faces
-
+    faces_on_edge = np.sort(np.column_stack([owner[first], owner[first+1]]), axis=1)
     return faces_on_edge
 
 def recenter_shape(verts,faces, align_principal_axes=True):
